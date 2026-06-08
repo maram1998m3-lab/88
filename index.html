@@ -240,7 +240,7 @@
     </div>
     <div style="display:flex;align-items:center;gap:12px;">
       <span class="sync-indicator" id="sync-status">
-        <i class="ti ti-circle-dot" style="color:#e05555; animation: pulse 1.5s infinite;"></i> جاري الاتصال بالسحابة...
+        <i class="ti ti-circle-dot" style="color:#e05555; animation: pulse 1.5s infinite;"></i> جاري التحميل...
       </span>
       <button class="btn-logout" onclick="logout()"><i class="ti ti-logout"></i> خروج</button>
     </div>
@@ -324,22 +324,30 @@
   import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
   import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
-  // Configuration setup
+  // Safe Config Parser
   const appId = typeof __app_id !== 'undefined' ? __app_id : 'furqan-measuring-platform-realtime';
-  const firebaseConfig = JSON.parse(__firebase_config);
-  
-  // Init Firebase services
-  const app = initializeApp(firebaseConfig);
-  const auth = getAuth(app);
-  const db = getFirestore(app);
+  let firebaseConfig = null;
+  let useLocalFallback = false;
+
+  try {
+    if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+      firebaseConfig = JSON.parse(__firebase_config);
+    } else {
+      useLocalFallback = true;
+    }
+  } catch (e) {
+    console.warn("Firebase configuration not available, using local mode fallback.", e);
+    useLocalFallback = true;
+  }
 
   // App State
   let currentUser = null;
   let itemsList = []; 
   const SECTIONS = ["bataqat", "natayij", "mutabaa", "irsaal"];
   let uploadTab = {};
+  const PIN = "1234"; // الرقم السري للمنصة
 
-  // DOM Elements & Bindings to window
+  // Export functions to window immediately so login/actions never block or crash
   window.doLogin = doLogin;
   window.logout = logout;
   window.openSection = openSection;
@@ -351,9 +359,41 @@
   window.downloadFile = downloadFile;
   window.closeConfirmModal = closeConfirmModal;
 
-  const PIN = "1234"; // الرقم السري للمنصة
+  // Initialize Firebase if config exists
+  let db = null;
+  let auth = null;
 
-  // Authenticaton Flow
+  if (!useLocalFallback && firebaseConfig) {
+    try {
+      const app = initializeApp(firebaseConfig);
+      auth = getAuth(app);
+      db = getFirestore(app);
+
+      // Authenticate
+      initAuth();
+      onAuthStateChanged(auth, (user) => {
+        currentUser = user;
+        if (user) {
+          updateSyncStatus(true);
+          subscribeToItems();
+        } else {
+          updateSyncStatus(false);
+        }
+      });
+    } catch (err) {
+      console.error("Firebase init failed, switching to local mode", err);
+      useLocalFallback = true;
+      updateSyncStatus(false);
+      loadLocalData();
+    }
+  } else {
+    // Immediate Local Setup
+    setTimeout(() => {
+      updateSyncStatus(false);
+      loadLocalData();
+    }, 100);
+  }
+
   async function initAuth() {
     try {
       if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
@@ -362,66 +402,85 @@
         await signInAnonymously(auth);
       }
     } catch (err) {
-      console.error("Authentication failed", err);
-      showNotif("⚠️ فشل الاتصال بقاعدة البيانات. حاول مرة أخرى.", true);
+      console.error("Auth failed", err);
+      useLocalFallback = true;
+      updateSyncStatus(false);
+      loadLocalData();
     }
   }
 
-  // Monitor auth state and subscribe to Firestore changes
-  onAuthStateChanged(auth, (user) => {
-    currentUser = user;
-    if (user) {
-      updateSyncStatus(true);
-      // Run Firestore listener
-      subscribeToItems();
-    } else {
-      updateSyncStatus(false);
-    }
-  });
-
-  // Start Auth
-  initAuth();
-
-  // Firestore Realtime Subscription (Strict Path Protocol)
+  // Firestore Realtime Subscription
   function subscribeToItems() {
-    if (!currentUser) return;
+    if (!currentUser || useLocalFallback || !db) return;
 
-    // RULE 1: Strict Paths
     const publicCollectionRef = collection(db, 'artifacts', appId, 'public', 'data', 'furqan_items');
 
-    // RULE 2: No Complex Queries, fetch all and filter/sort in memory
     onSnapshot(publicCollectionRef, (snapshot) => {
       itemsList = [];
       snapshot.forEach((doc) => {
         itemsList.push({ id: doc.id, ...doc.data() });
       });
 
-      // Sort items globally by date or createdAt
       itemsList.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-
       updateCounts();
       if (window.currentSectionName) {
         renderSection(window.currentSectionName);
       }
     }, (error) => {
-      console.error("Firestore sync error:", error);
-      showNotif("⚠️ خطأ في مزامنة البيانات.", true);
+      console.error("Firestore sync error, fallback to local:", error);
+      useLocalFallback = true;
+      updateSyncStatus(false);
+      loadLocalData();
     });
   }
 
-  // Update Indicator
+  function loadLocalData() {
+    const saved = localStorage.getItem("furqan_local_items");
+    if (saved) {
+      try {
+        itemsList = JSON.parse(saved);
+      } catch (e) {
+        itemsList = [];
+      }
+    } else {
+      itemsList = [];
+    }
+    updateCounts();
+    if (window.currentSectionName) {
+      renderSection(window.currentSectionName);
+    }
+  }
+
+  function saveLocalData() {
+    localStorage.setItem("furqan_local_items", JSON.stringify(itemsList));
+  }
+
   function updateSyncStatus(connected) {
     const statusEl = document.getElementById("sync-status");
-    if (connected) {
+    const bannerEl = document.getElementById("banner-text");
+    if (connected && !useLocalFallback) {
       statusEl.innerHTML = `<i class="ti ti-circle-check" style="color:#4ade80"></i> متصل بالسحابة · مزامنة لحظية نشطة`;
+      if (bannerEl) bannerEl.textContent = "البيانات متزامنة سحابياً بشكل لحظي — أي تعديل يظهر فوراً للطرف الآخر دون تحديث";
     } else {
-      statusEl.innerHTML = `<i class="ti ti-circle-dot" style="color:#e05555"></i> غير متصل بالسحابة`;
+      statusEl.innerHTML = `<i class="ti ti-device-sd-card" style="color:#e2a854"></i> وضع المعاينة اللامركزي نشط (حفظ محلي)`;
+      if (bannerEl) bannerEl.textContent = "يعمل النظام حالياً في وضع الحفظ الذاتي للمتصفح التجريبي";
     }
+  }
+
+  // Helper to convert Eastern Arabic digits (١٢٣٤) to Western digits (1234)
+  function normalizeDigits(str) {
+    return str.replace(/[٠-٩]/g, function(d) {
+      return d.charCodeAt(0) - 1632;
+    }).replace(/[۰-۹]/g, function(d) {
+      return d.charCodeAt(0) - 1776;
+    });
   }
 
   // LOGIN SCREEN LOGIC
   function doLogin() {
-    const fieldVal = document.getElementById("pin-field").value;
+    const rawVal = document.getElementById("pin-field").value;
+    const fieldVal = normalizeDigits(rawVal.trim());
+    
     if (fieldVal === PIN) {
       document.getElementById("login-screen").style.display = "none";
       document.getElementById("app").style.display = "flex";
@@ -546,27 +605,22 @@
   }
 
   async function handleFiles(sectionName, files) {
-    if (!currentUser) {
-      showNotif("⚠️ أنت غير متصل بالسحابة حالياً", true);
-      return;
-    }
-
     const file = files[0];
     if (!file) return;
 
-    // Check size limit (Firestore document limit is 1MB, so let's keep it safe at 800KB max)
     if (file.size > 800 * 1024) {
       showCustomAlertModal("الملف كبير جداً!", "حجم الملف يتعدى الحد الأقصى للمزامنة اللحظية (800KB). لضمان الأداء السريع وسرعة المزامنة بين الأجهزة، يُفضل رفع الملف على Google Drive ومشاركة الرابط في قسم 'إضافة رابط'.");
       return;
     }
 
-    showLoading("جاري تشفير ورفع الملف للسحابة...");
+    showLoading("جاري تشفير ورفع الملف...");
 
     const reader = new FileReader();
     reader.onload = async (e) => {
       try {
         const itemId = Date.now() + "_" + Math.random().toString(36).slice(2);
         const itemData = {
+          id: itemId,
           section: sectionName,
           type: "file",
           name: file.name,
@@ -576,16 +630,22 @@
           createdAt: Date.now()
         };
 
-        // Write to Firestore under the strict path
-        const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'furqan_items', itemId);
-        await setDoc(docRef, itemData);
+        if (!useLocalFallback && db && currentUser) {
+          const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'furqan_items', itemId);
+          await setDoc(docRef, itemData);
+        } else {
+          itemsList.unshift(itemData);
+          saveLocalData();
+          updateCounts();
+          renderSection(sectionName);
+        }
 
         hideLoading();
-        showNotif("✅ تم رفع وحفظ الملف للجميع!");
+        showNotif("✅ تم حفظ الملف بنجاح!");
       } catch (err) {
         console.error("Error saving file:", err);
         hideLoading();
-        showNotif("⚠️ حدث خطأ أثناء حفظ الملف سحابياً", true);
+        showNotif("⚠️ حدث خطأ أثناء حفظ الملف", true);
       }
     };
     reader.readAsDataURL(file);
@@ -593,11 +653,6 @@
 
   // URL ADDER
   async function addUrl(sectionName) {
-    if (!currentUser) {
-      showNotif("⚠️ أنت غير متصل بالسحابة", true);
-      return;
-    }
-
     const urlVal = document.getElementById("url-val-"+sectionName).value.trim();
     const urlName = document.getElementById("url-name-"+sectionName).value.trim() || urlVal;
     
@@ -606,7 +661,6 @@
       return; 
     }
 
-    // Basic absolute link check
     let verifiedUrl = urlVal;
     if (!/^https?:\/\//i.test(urlVal)) {
       verifiedUrl = 'https://' + urlVal;
@@ -617,6 +671,7 @@
     try {
       const itemId = Date.now() + "_" + Math.random().toString(36).slice(2);
       const itemData = {
+        id: itemId,
         section: sectionName,
         type: "url",
         name: urlName,
@@ -625,13 +680,19 @@
         createdAt: Date.now()
       };
 
-      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'furqan_items', itemId);
-      await setDoc(docRef, itemData);
+      if (!useLocalFallback && db && currentUser) {
+        const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'furqan_items', itemId);
+        await setDoc(docRef, itemData);
+      } else {
+        itemsList.unshift(itemData);
+        saveLocalData();
+        updateCounts();
+        renderSection(sectionName);
+      }
 
       hideLoading();
-      showNotif("✅ تم إضافة الرابط بنجاح ومزامنته!");
+      showNotif("✅ تم إضافة الرابط بنجاح!");
       
-      // Reset inputs
       document.getElementById("url-val-"+sectionName).value = "";
       document.getElementById("url-name-"+sectionName).value = "";
     } catch (err) {
@@ -641,29 +702,36 @@
     }
   }
 
-  // DELETE HANDLER (Uses premium Custom Modal instead of browser confirm)
+  // DELETE HANDLER
   function deleteItem(sectionName, itemId) {
     showConfirmModal(
       "تأكيد الحذف",
-      "هل أنت متأكد من رغبتك في حذف هذا العنصر؟ سيتم حذفه نهائياً لدى الطرف الآخر أيضاً بشكل فوري.",
+      "هل أنت متأكد من رغبتك في حذف هذا العنصر؟ سيتم إزالته نهائياً بشكل فوري.",
       async () => {
         closeConfirmModal();
-        showLoading("جاري الحذف نهائياً...");
+        showLoading("جاري الحذف...");
         try {
-          const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'furqan_items', itemId);
-          await deleteDoc(docRef);
+          if (!useLocalFallback && db && currentUser) {
+            const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'furqan_items', itemId);
+            await deleteDoc(docRef);
+          } else {
+            itemsList = itemsList.filter(x => x.id !== itemId);
+            saveLocalData();
+            updateCounts();
+            renderSection(sectionName);
+          }
           hideLoading();
-          showNotif("🗑 تم حذف العنصر من السحابة");
+          showNotif("🗑 تم حذف العنصر بنجاح");
         } catch (err) {
           console.error("Error deleting item:", err);
           hideLoading();
-          showNotif("⚠️ فشل الحذف من قاعدة البيانات", true);
+          showNotif("⚠️ فشل الحذف", true);
         }
       }
     );
   }
 
-  // DOWNLOAD HANDLER (Decodes base64 back)
+  // DOWNLOAD HANDLER
   function downloadFile(itemId) {
     const item = itemsList.find(x => x.id === itemId);
     if (!item || !item.dataUrl) return;
@@ -679,7 +747,7 @@
     document.getElementById("confirm-text").textContent = text;
     
     const confirmBtn = document.getElementById("confirm-yes-btn");
-    confirmBtn.className = "btn-modal-confirm"; // reset class
+    confirmBtn.className = "btn-modal-confirm";
     confirmBtn.textContent = "تأكيد الحذف";
     confirmBtn.onclick = onConfirm;
 
@@ -692,7 +760,7 @@
     
     const confirmBtn = document.getElementById("confirm-yes-btn");
     confirmBtn.textContent = "حسناً فهمت";
-    confirmBtn.className = "btn-modal-cancel"; // Style like action dismiss
+    confirmBtn.className = "btn-modal-cancel";
     confirmBtn.onclick = closeConfirmModal;
 
     document.getElementById("confirm-modal").classList.add("show");
